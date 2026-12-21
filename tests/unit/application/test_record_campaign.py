@@ -465,6 +465,116 @@ def test_failed_sidecar_at_reopen_keeps_the_end_dated_at_the_next_clip() -> None
     assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=1)
 
 
+def _open_clip_rig() -> _Rig:
+    """A rig recording `audio-1` and clip `video-2` (motion on), the colony mic missing; + 2 s."""
+    rig = _Rig()
+    rig.audio.missing = ("colony",)
+    rig.camera.motion = True
+    rig.run(2)
+    return rig
+
+
+def _fail_next_tick(rig: _Rig) -> None:
+    rig.camera.motion_detected = _raise  # type: ignore[method-assign]
+    assert rig.campaign.tick() is RigState.FAULT
+    del rig.camera.motion_detected
+
+
+def test_fault_writes_the_abandoned_audio_sidecar_at_the_next_tick() -> None:
+    rig = _open_clip_rig()
+    rig.audio.span = (_NOON, _NOON + timedelta(seconds=1.9))
+    _fail_next_tick(rig)  # + 2 s
+    assert rig.audio.open_segment is None
+    rig.clock.advance(1)
+
+    rig.campaign.tick()
+
+    sidecar = rig.store.sidecars["audio-1"]
+    assert (sidecar.start_utc, sidecar.end_utc) == (_NOON, _NOON + timedelta(seconds=1.9))
+    assert sidecar.missing_inputs == ("colony",)
+
+
+def test_fault_without_an_audio_span_ends_the_audio_sidecar_at_the_failed_tick() -> None:
+    rig = _open_clip_rig()
+    _fail_next_tick(rig)
+    rig.clock.advance(1)
+
+    rig.campaign.tick()
+
+    assert rig.store.sidecars["audio-1"].end_utc == _NOON + timedelta(seconds=2)
+
+
+def test_fault_closes_the_abandoned_clip_through_the_ring() -> None:
+    rig = _open_clip_rig()
+    rig.camera.motion = False
+    _fail_next_tick(rig)  # + 2 s: the clip is stopped
+    assert rig.camera.open_clip is None
+    rig.clock.advance(1)
+    rig.run(7)  # ticks + 3 s to + 9 s, within the ring
+    assert "video-2" not in rig.store.sidecars
+
+    rig.run(1)  # + 10 s: one ring after the fault
+
+    sidecar = rig.store.sidecars["video-2"]
+    assert sidecar.end_utc == _NOON + timedelta(seconds=2)
+    assert sidecar.missing_inputs == ("colony",)
+
+
+def test_release_within_the_ring_ends_the_abandoned_clip_at_the_release() -> None:
+    rig = _open_clip_rig()
+    _fail_next_tick(rig)
+    rig.clock.advance(3)
+
+    rig.campaign.close()
+
+    assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=5)
+
+
+def test_abandoned_clip_whose_stop_failed_keeps_the_failed_tick_as_end() -> None:
+    rig = _open_clip_rig()
+    rig.camera.stop_clip = _raise  # type: ignore[method-assign]
+    _fail_next_tick(rig)
+    del rig.camera.stop_clip
+    rig.clock.advance(3)
+
+    rig.campaign.close()
+
+    assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=2)
+
+
+def test_fault_with_a_failing_store_still_enters_fault_and_retries_the_sidecars() -> None:
+    rig = _open_clip_rig()
+    rig.store.write_sidecar = _raise  # type: ignore[method-assign]
+    rig.audio.stop_segment = _raise  # type: ignore[method-assign]
+    rig.camera.settings = _raise  # type: ignore[method-assign]
+    _fail_next_tick(rig)  # + 2 s
+    assert rig.campaign.tick() is RigState.FAULT  # the queued sidecar fails again
+    del rig.store.write_sidecar, rig.audio.stop_segment, rig.camera.settings
+    rig.clock.advance(1)
+
+    rig.campaign.tick()
+    rig.campaign.close()
+
+    assert rig.store.sidecars["audio-1"].end_utc == _NOON + timedelta(seconds=2)
+    assert rig.store.sidecars["audio-1"].settings == {"sample_rate_hz": 48_000}
+    assert rig.store.sidecars["video-2"].settings == {}
+
+
+def test_failed_reopen_keeps_both_clips_sidecars() -> None:
+    rig = _closed_clip_rig()
+    rig.clock.advance(1)
+    rig.camera.motion = True
+    rig.store.write_sidecar = _raise  # type: ignore[method-assign]
+    assert rig.campaign.tick() is RigState.FAULT  # + 9 s: video-3 opened, video-2's write failed
+    del rig.store.write_sidecar
+    rig.clock.advance(1)
+
+    rig.campaign.close()
+
+    assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=1)
+    assert rig.store.sidecars["video-3"].end_utc == _NOON + timedelta(seconds=10)
+
+
 def _raise(*_: object) -> NoReturn:
     raise OSError("disk I/O error")
 
