@@ -8,7 +8,7 @@
   normal close paths best-effort, the clip through the ring [435/500] over writing both sidecars
   at once with end = now [350] and a `fault` marker in `missing_inputs` [330]
 - Checks run: adversarial review (findings, verify) · `mise x -- just check`
-- Verdict: push gate open after round 3 · Must 0 · Should 8 (fixed) · Nice 10 (fixed)
+- Verdict: push gate open after round 4 · Must 0 · Should 9 (fixed) · Nice 12 (fixed)
 
 ## Pre-push checks
 
@@ -28,7 +28,7 @@
   camera in the adapter; the fake camera now reports a loss once, like the adapter (round 3),
   so `test_abandoned_clip_of_a_lost_camera_keeps_the_failed_tick_as_end` fails with a second
   call; `test_camera_loss_on_a_failed_tick_is_still_seen_at_the_next_one` covers a loss on a
-  tick that fails before its health check.
+  tick that fails before its health check, with no other missing input (round 4).
 - `record_campaign.py` · an audio segment whose sidecar failed inside `_close_audio` lost its
   last-sample end (the adapter has no span on a second stop) · **Fixed**: `_OpenSegment.end` keeps
   it; the fake now drops its span after one stop, like the adapter; test
@@ -51,6 +51,8 @@
 - Stuck-sidecar warning without its cause · **Fixed**: the error message, no traceback, so a
   sidecar stuck for long does not flood the journal (round 3).
 - Docstring wrapping · **Fixed** (round 3).
+- Over-long lines in `02-sequence-recording.md` · **Fixed**.
+- Over-long comment line in `record_campaign.py` · **Fixed** (round 4).
 
 ## Known limit
 
@@ -58,7 +60,6 @@
   stop through the ring; the next tick sees the loss and takes it off the ring. Only a `close()`
   before that tick dates its end late, by under one tick. Asking `healthy()` again would reopen
   the camera, so the use case cannot know sooner.
-- Over-long lines in `02-sequence-recording.md` · **Fixed**.
 
 ## Out of scope (pre-existing, noted for follow-up)
 

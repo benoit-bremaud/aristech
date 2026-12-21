@@ -317,7 +317,7 @@ class RecordCampaign:
         for sidecar in pending:
             try:
                 self._write_sidecar(sidecar.segment, sidecar.kind, sidecar.end, sidecar.settings)
-            except Exception as error:  # noqa: BLE001 — one unwritable sidecar must not stop the rig
+            except Exception as error:  # noqa: BLE001 — one bad sidecar must not stop the rig
                 _log.warning(
                     "queued sidecar for %s still unwritable: %s", sidecar.segment.path, error
                 )

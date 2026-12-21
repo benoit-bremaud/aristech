@@ -607,9 +607,10 @@ def test_camera_loss_on_a_failed_tick_is_still_seen_at_the_next_one() -> None:
     rig.store.free_fraction = _raise  # type: ignore[method-assign]
     assert rig.campaign.tick() is RigState.FAULT  # fails before the health check
     del rig.store.free_fraction
+    rig.audio.missing = ()  # only the camera loss can degrade the next tick
     rig.clock.advance(1)
 
-    assert rig.campaign.tick() is RigState.DEGRADED
+    assert rig.campaign.tick() is RigState.DEGRADED  # RECORDING if the loss was swallowed
 
 
 def test_audio_sidecar_failed_at_rotation_keeps_its_last_sample() -> None:
