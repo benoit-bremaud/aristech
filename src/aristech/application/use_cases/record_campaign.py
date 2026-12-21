@@ -18,11 +18,20 @@ neither file. A clip whose camera was lost is never resumed and keeps its end. `
 releases the camera, which writes the ring into a clip stopped less than one ring before
 (#180): that clip ends at the release; one whose output already closed (ring elapsed, next clip
 opened, camera lost) keeps its end.
+
+A failed tick (FAULT) still gives every open segment its sidecar, best-effort (#185): the clip
+stopped by a live camera closes through the ring, never resumed, otherwise it ends at the
+failed tick; the audio segment ends at its last sample, else at the failed tick. Their
+`missing_inputs` are those seen while they ran. A sidecar that cannot be written then is queued
+in memory and retried at each tick, after rotation, and on `close()`; a failing write stays
+queued and never blocks recording or the FAULT path, but the queue is lost if the process exits.
 """
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from typing import TypeVar
 
 from aristech.application.ports.capture import (
     AudioRecorder,
@@ -34,6 +43,7 @@ from aristech.application.ports.capture import (
 from aristech.domain import RigState, SegmentMetadata, daylight_window
 
 _log = logging.getLogger("aristech.capture")
+_T = TypeVar("_T")
 _GOP = timedelta(seconds=1)  # the camera adapter pins one keyframe a second
 
 
@@ -73,6 +83,15 @@ class _OpenSegment:
     start: datetime
     trigger: str
     missing: set[str] = field(default_factory=set)
+    end: datetime | None = None  # set once stopped, so a failed sidecar write keeps it (#185)
+
+
+@dataclass(frozen=True, slots=True)
+class _Sidecar:
+    segment: _OpenSegment
+    kind: str
+    end: datetime
+    settings: Settings
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +128,8 @@ class RecordCampaign:
         self._clip: _OpenSegment | None = None
         self._closing: _ClosingClip | None = None
         self._last_motion: datetime | None = None
+        self._camera_lost = False  # seen by this tick's health check, for a failed tick
+        self._unwritten: list[_Sidecar] = []  # sidecars of a failed tick, retried (#185)
 
     @property
     def state(self) -> RigState:
@@ -126,11 +147,13 @@ class RecordCampaign:
             return self._tick(now)
         except Exception:  # noqa: BLE001 — see docstring; logged with the traceback
             _log.exception("recording step failed")
-            self._abandon_segments()
+            self._abandon_segments(now)
             return self._enter(RigState.FAULT, "recording step failed")
 
     def _tick(self, now: datetime) -> RigState:
+        self._camera_lost = False
         space_ok = self._enough_space()  # rotation first, so a full disk can still recover
+        self._write_unwritten()
         if self._closing is not None and now - self._closing.closed_at >= self._config.ring:
             self._flush_closing(self._closing.closed_at)
         if not space_ok:
@@ -143,6 +166,7 @@ class RecordCampaign:
             self._stop_all(now)
             return self._enter(RigState.IDLE, "outside the daylight window")
         camera_ok = self._camera.healthy()
+        self._camera_lost = not camera_ok
         audio_ok = self._audio.healthy()
         if not camera_ok and not audio_ok:
             self._stop_all(now, on_ring=False)  # the adapter released the lost camera
@@ -168,6 +192,7 @@ class RecordCampaign:
             # Still on the ring: the release wrote it into the file up to now (#180).
             self._closing = replace(closing, closed_at=now)
         self._flush_closing(now)
+        self._write_unwritten()
 
     def _enough_space(self) -> bool:
         while self._store.free_fraction() < self._config.rotate_below:
@@ -251,15 +276,46 @@ class RecordCampaign:
         self._close_audio(now)
         self._close_clip(now, on_ring)
 
-    def _abandon_segments(self) -> None:
-        """Best-effort release after a failed step; the next tick opens fresh segments."""
-        for stop in (self._audio.stop_segment, self._camera.stop_clip):
+    def _abandon_segments(self, now: datetime) -> None:
+        """Best-effort close after a failed step, queueing the sidecars (#185).
+
+        The next tick opens fresh segments and retries the queue. Nothing here may raise.
+        """
+        audio, clip = self._audio_segment, self._clip
+        self._audio_segment = self._clip = None
+        if audio is not None:
+            end = audio.end or now
+            if audio.end is None:  # not stopped yet: _close_audio did not get that far
+                span = _best_effort(self._audio.stop_segment)
+                if span is not None:
+                    audio.start, end = span
+            settings = _best_effort(self._audio.settings) or {}
+            self._unwritten.append(_Sidecar(audio, "audio", end, settings))
+        if clip is None:
+            return
+        stopped = _best_effort(self._stop_camera_clip) is True
+        # Never ask `healthy()` again: the adapter reports a loss once, then reopens the camera.
+        on_ring = stopped and not self._camera_lost
+        settings = _best_effort(self._camera.settings) or {}
+        # Stopped by a live camera: its file takes the ring like any closed clip, but is never
+        # resumed. Otherwise (stop failed, camera lost) the file ends here.
+        self._closing = _ClosingClip(clip, now, settings, on_ring=on_ring)
+
+    def _stop_camera_clip(self) -> bool:
+        self._camera.stop_clip()
+        return True
+
+    def _write_unwritten(self) -> None:
+        """Write the queued sidecars; one that fails stays queued and recording goes on."""
+        pending, self._unwritten = self._unwritten, []
+        for sidecar in pending:
             try:
-                stop()
-            except Exception:  # noqa: BLE001 — already in FAULT; keep releasing the others
-                _log.debug("release after failure also failed", exc_info=True)
-        self._audio_segment = None
-        self._clip = None
+                self._write_sidecar(sidecar.segment, sidecar.kind, sidecar.end, sidecar.settings)
+            except Exception as error:  # noqa: BLE001 — one bad sidecar must not stop the rig
+                _log.warning(
+                    "queued sidecar for %s still unwritable: %s", sidecar.segment.path, error
+                )
+                self._unwritten.append(sidecar)
 
     def _close_audio(self, now: datetime) -> None:
         if self._audio_segment is None:
@@ -268,6 +324,7 @@ class RecordCampaign:
         end = now
         if span is not None:
             self._audio_segment.start, end = span
+        self._audio_segment.end = end
         self._write_sidecar(self._audio_segment, "audio", end, self._audio.settings())
         self._audio_segment = None
 
@@ -288,11 +345,14 @@ class RecordCampaign:
         closing = self._closing
         if closing is not None:
             end = min(closing.closed_at, ends_by)
-            # Kept with its end on a write error, retried at the next tick.
-            # Its output has closed by now (ring elapsed or next clip opened).
-            self._closing = _ClosingClip(closing.segment, end, closing.settings, on_ring=False)
-            self._write_sidecar(closing.segment, "video", end, closing.settings)
+            # Its output has closed by now (ring elapsed or next clip opened): the end is final.
             self._closing = None
+            try:
+                self._write_sidecar(closing.segment, "video", end, closing.settings)
+            except Exception:
+                # Queued, so a sidecar that stays unwritable cannot block recording (#185).
+                self._unwritten.append(_Sidecar(closing.segment, "video", end, closing.settings))
+                raise
 
     def _write_sidecar(
         self,
@@ -324,3 +384,12 @@ class RecordCampaign:
             _log.log(level, "rig %s -> %s (%s)", self._state.value, state.value, reason)
             self._state = state
         return state
+
+
+def _best_effort(step: Callable[[], _T]) -> _T | None:
+    """Run `step`, logging and swallowing its error: the rig is already in FAULT."""
+    try:
+        return step()
+    except Exception:  # noqa: BLE001 — already in FAULT; keep releasing the others
+        _log.debug("release after failure also failed", exc_info=True)
+        return None

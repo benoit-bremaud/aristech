@@ -1,3 +1,4 @@
+from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import NoReturn
@@ -37,8 +38,12 @@ class _FakeCamera:
         # False: the pending close already fired, so a reopen within the ring is a new clip (#178).
         self.resumable = False
         self.resumed = 0
+        self.lost = False  # like the adapter: a loss is reported once, then the camera reopens
 
     def healthy(self) -> bool:
+        if self.lost:
+            self.lost = False
+            return False
         return self.ok
 
     def motion_detected(self) -> bool:
@@ -86,7 +91,8 @@ class _FakeAudio:
 
     def stop_segment(self) -> tuple[datetime, datetime] | None:
         self.open_segment = None
-        return self.span
+        span, self.span = self.span, None  # like the adapter: a second stop has no span
+        return span
 
     def settings(self) -> Mapping[str, str | int | float]:
         return {"sample_rate_hz": 48_000}
@@ -99,6 +105,7 @@ class _FakeStore:
     def __init__(self) -> None:
         self.free = 0.5
         self.sidecars: dict[str, SegmentMetadata] = {}
+        self.writes: Counter[str] = Counter()
         self.deletable = 0
         self.deleted = 0
         self._count = 0
@@ -109,6 +116,7 @@ class _FakeStore:
 
     def write_sidecar(self, path: str, metadata: SegmentMetadata) -> None:
         self.sidecars[path] = metadata
+        self.writes[path] += 1
 
     def free_fraction(self) -> float:
         return self.free
@@ -463,6 +471,196 @@ def test_failed_sidecar_at_reopen_keeps_the_end_dated_at_the_next_clip() -> None
     rig.run(1)
 
     assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=1)
+
+
+def _open_clip_rig() -> _Rig:
+    """A rig recording `audio-1` and clip `video-2` (motion on), the colony mic missing; + 2 s."""
+    rig = _Rig()
+    rig.audio.missing = ("colony",)
+    rig.camera.motion = True
+    rig.run(2)
+    return rig
+
+
+def _fail_next_tick(rig: _Rig) -> None:
+    rig.camera.motion_detected = _raise  # type: ignore[method-assign]
+    assert rig.campaign.tick() is RigState.FAULT
+    del rig.camera.motion_detected
+
+
+def test_fault_writes_the_abandoned_audio_sidecar_at_the_next_tick() -> None:
+    rig = _open_clip_rig()
+    rig.audio.span = (_NOON, _NOON + timedelta(seconds=1.9))
+    _fail_next_tick(rig)  # + 2 s
+    assert rig.audio.open_segment is None
+    rig.clock.advance(1)
+
+    rig.campaign.tick()
+
+    sidecar = rig.store.sidecars["audio-1"]
+    assert (sidecar.start_utc, sidecar.end_utc) == (_NOON, _NOON + timedelta(seconds=1.9))
+    assert sidecar.missing_inputs == ("colony",)
+
+
+def test_fault_without_an_audio_span_ends_the_audio_sidecar_at_the_failed_tick() -> None:
+    rig = _open_clip_rig()
+    _fail_next_tick(rig)
+    rig.clock.advance(1)
+
+    rig.campaign.tick()
+
+    assert rig.store.sidecars["audio-1"].end_utc == _NOON + timedelta(seconds=2)
+
+
+def test_fault_closes_the_abandoned_clip_through_the_ring() -> None:
+    rig = _open_clip_rig()
+    rig.camera.motion = False
+    _fail_next_tick(rig)  # + 2 s: the clip is stopped
+    assert rig.camera.open_clip is None
+    rig.clock.advance(1)
+    rig.run(7)  # ticks + 3 s to + 9 s, within the ring
+    assert "video-2" not in rig.store.sidecars
+
+    rig.run(1)  # + 10 s: one ring after the fault
+
+    sidecar = rig.store.sidecars["video-2"]
+    assert sidecar.end_utc == _NOON + timedelta(seconds=2)
+    assert sidecar.missing_inputs == ("colony",)
+
+
+def test_release_within_the_ring_ends_the_abandoned_clip_at_the_release() -> None:
+    rig = _open_clip_rig()
+    _fail_next_tick(rig)
+    rig.clock.advance(3)
+
+    rig.campaign.close()
+
+    assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=5)
+
+
+def test_abandoned_clip_whose_stop_failed_keeps_the_failed_tick_as_end() -> None:
+    rig = _open_clip_rig()
+    rig.camera.stop_clip = _raise  # type: ignore[method-assign]
+    _fail_next_tick(rig)
+    del rig.camera.stop_clip
+    rig.clock.advance(3)
+
+    rig.campaign.close()
+
+    assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=2)
+
+
+def test_fault_with_a_failing_store_still_enters_fault_and_retries_the_sidecars() -> None:
+    rig = _open_clip_rig()
+    rig.store.write_sidecar = _raise  # type: ignore[method-assign]
+    rig.audio.stop_segment = _raise  # type: ignore[method-assign]
+    rig.camera.settings = _raise  # type: ignore[method-assign]
+    rig.audio.settings = _raise  # type: ignore[method-assign]
+    _fail_next_tick(rig)  # + 2 s
+    del rig.audio.stop_segment, rig.camera.settings, rig.audio.settings
+    rig.camera.motion = False  # no reopen, whose own flush would fail the tick
+    assert rig.campaign.tick() is RigState.DEGRADED  # the queued sidecars fail; recording goes on
+    del rig.store.write_sidecar
+    rig.clock.advance(1)
+
+    rig.campaign.tick()
+    rig.campaign.close()
+
+    assert rig.store.sidecars["audio-1"].end_utc == _NOON + timedelta(seconds=2)
+    assert rig.store.sidecars["audio-1"].settings == {}
+    assert rig.store.sidecars["video-2"].settings == {}
+
+
+def test_failed_reopen_keeps_both_clips_sidecars() -> None:
+    rig = _closed_clip_rig()
+    rig.clock.advance(1)
+    rig.camera.motion = True
+    rig.store.write_sidecar = _raise  # type: ignore[method-assign]
+    assert rig.campaign.tick() is RigState.FAULT  # + 9 s: video-3 opened, video-2's write failed
+    del rig.store.write_sidecar
+    rig.clock.advance(1)
+
+    rig.campaign.close()
+
+    assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=1)
+    assert rig.store.sidecars["video-3"].end_utc == _NOON + timedelta(seconds=10)
+    assert set(rig.store.writes.values()) == {1}
+
+
+def test_abandoned_clip_of_a_lost_camera_keeps_the_failed_tick_as_end() -> None:
+    rig = _open_clip_rig()
+    rig.camera.lost = True
+    rig.audio.ok = False
+    rig.store.write_sidecar = _raise  # type: ignore[method-assign]
+    assert rig.campaign.tick() is RigState.FAULT  # + 2 s: both lost, the audio sidecar fails
+    del rig.store.write_sidecar
+    rig.clock.advance(3)
+
+    rig.campaign.close()
+
+    assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=2)
+
+
+def test_camera_loss_on_a_failed_tick_is_still_seen_at_the_next_one() -> None:
+    rig = _open_clip_rig()
+    rig.camera.lost = True
+    rig.store.free_fraction = _raise  # type: ignore[method-assign]
+    assert rig.campaign.tick() is RigState.FAULT  # fails before the health check
+    del rig.store.free_fraction
+    rig.audio.missing = ()  # only the camera loss can degrade the next tick
+    rig.clock.advance(1)
+
+    assert rig.campaign.tick() is RigState.DEGRADED  # RECORDING if the loss was swallowed
+
+
+def test_unwritable_closing_clip_sidecar_does_not_stop_recording() -> None:
+    rig = _closed_clip_rig()
+    write = rig.store.write_sidecar
+
+    def fails_for_video_2(path: str, metadata: SegmentMetadata) -> None:
+        if path == "video-2":
+            raise OSError("folder gone")
+        write(path, metadata)
+
+    rig.store.write_sidecar = fails_for_video_2  # type: ignore[method-assign]
+    rig.run(6)  # the tick at + 13 s: the ring elapses, the write fails
+
+    assert rig.campaign.tick() is RigState.RECORDING  # + 14 s
+    assert rig.audio.open_segment is not None
+
+
+def test_audio_sidecar_failed_at_rotation_keeps_its_last_sample() -> None:
+    rig = _Rig()
+    rig.run(600)
+    first = _NOON + timedelta(seconds=0.2)
+    last = _NOON + timedelta(seconds=599.7)
+    rig.audio.span = (first, last)
+    rig.store.write_sidecar = _raise  # type: ignore[method-assign]
+    assert rig.campaign.tick() is RigState.FAULT  # + 600 s: rotation, the write failed
+    del rig.store.write_sidecar
+    rig.clock.advance(1)
+
+    rig.campaign.tick()
+
+    sidecar = rig.store.sidecars["audio-1"]
+    assert (sidecar.start_utc, sidecar.end_utc) == (first, last)
+
+
+def test_one_unwritable_sidecar_does_not_stop_recording() -> None:
+    rig = _open_clip_rig()
+    _fail_next_tick(rig)
+    write = rig.store.write_sidecar
+
+    def fails_for_audio_1(path: str, metadata: SegmentMetadata) -> None:
+        if path == "audio-1":
+            raise OSError("folder gone")
+        write(path, metadata)
+
+    rig.store.write_sidecar = fails_for_audio_1  # type: ignore[method-assign]
+    rig.clock.advance(1)
+
+    assert rig.campaign.tick() is RigState.DEGRADED  # colony mic still missing
+    assert rig.audio.open_segment is not None
 
 
 def _raise(*_: object) -> NoReturn:
