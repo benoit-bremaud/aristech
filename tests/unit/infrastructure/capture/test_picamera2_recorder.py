@@ -288,10 +288,26 @@ def test_new_clip_racing_the_deferred_close_closes_the_old_output_once(
     recorder.close()
 
 
+class _FiredTimer(threading.Timer):
+    """A timer whose callback is already past `cancel()`: it runs once `go` is set."""
+
+    def __init__(self, interval: float, function: Any, args: Any = None) -> None:
+        super().__init__(interval, function, args)
+        self.go = threading.Event()
+
+    def cancel(self) -> None:
+        pass  # too late: the callback is already running
+
+    def run(self) -> None:
+        self.go.wait(2)
+        self.function(*self.args)
+
+
 def test_stale_timer_after_a_resume_and_a_new_stop_does_not_cut_the_ring(
-    camera: _FakeCamera,
+    camera: _FakeCamera, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A timer that fired before the resume must not close the output the new stop delays.
+    # A timer that fired just before the resume must not close the output a new stop delays.
+    monkeypatch.setattr(picamera2_recorder.threading, "Timer", _FiredTimer)
     camera.frames = [_frame(100)] * 10_000
     recorder = Picamera2Recorder(ring_seconds=5, motion_hz=10)
     recorder.healthy()
@@ -300,11 +316,17 @@ def test_stale_timer_after_a_resume_and_a_new_stop_does_not_cut_the_ring(
     stale = recorder._pending_close
     assert recorder.resume_clip() is True
     recorder.stop_clip()
-    circular = camera.output
-    assert stale is not None
+    fresh = recorder._pending_close
+    assert isinstance(stale, _FiredTimer)
+    assert isinstance(fresh, _FiredTimer)
 
-    stale.run()  # the cancelled callback, run on this thread as if it had already fired
-    assert circular.open is True
+    stale.go.set()
+    stale.join(2)
+
+    assert camera.output.open is True
+    fresh.go.set()
+    fresh.join(2)
+    assert camera.output.open is False
     recorder.close()
 
 
