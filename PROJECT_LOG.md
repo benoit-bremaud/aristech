@@ -548,3 +548,18 @@ Audit session continued past midnight: closed the planning and hygiene work open
   - Pre-push review: 1 Must, 4 Should and 9 Nice handled over four rounds (1 Nice noted as a known limit); 2 hosted review findings: 1 fixed (clip closed by a camera loss, alone or with the audio), 1 kept (release end read slightly before the encoder stop, never over-claims).
   - **Verification**: `just gate` green on `b13e20c` (400 tests, coverage 97 %, SonarQube gate passed, no leaks); CodeQL and dependency review green.
   - **Next**: check the shutdown flush on the bench; follow-ups #184 (pending close after a camera loss), #185 (sidecar for a clip abandoned on a fault), #190 (close timer racing a reopen).
+
+## 2026-12-21
+
+- **PR #208 merged** (`f6d5863`) — `fix(deps): bump filelock to 4.7.0 past 30 OSV advisories`. Issue #206.
+  - osv-scanner failed `just check` on `filelock==4.2.4` (30 advisories, 5 Medium, 25 Low, fixed in 4.3.0); relock moves only filelock, and the `requirements.in` floor is now `>=4.3.0`.
+  - Not run with torch itself or the VespAI weights; the resolver accepts 4.7.0 with torch 2.14.1 and a scratch venv exercises the `FileLock` API.
+  - **Verification**: `just gate` green on `cb7f766` (SonarQube gate passed, osv and gitleaks clean); merged by owner waiver (no gate attestation in this repo).
+- **PR #212 merged** (`46e9383`) — `fix(capture): resume a clip stopped within its ring instead of reopening`. Issues #191, #190.
+  - A clip reopened within one ring lost up to one GOP (about 29 frames) between the two files.
+  - Fix (MCDA): resume the closing clip [445/500] over a tee output [290] and closing at the new first keyframe [285]. Motion within the ring after a post-roll stop drops the pending close (`CameraRecorder.resume_clip`) and the same file goes on; the 5 min cap still counts from the first open.
+  - A new clip still opens after the cap, a camera lost within the ring (never resumed, keeps its end), or a close that already fired. The deferred close, the resume and the release share one lock, and the deferred close acts only while it is still the pending timer: this fixes the #190 race.
+  - Spec capture-rig, sequence and state diagrams updated first; tests for each case, including a timer already past `cancel()`.
+  - Pre-push review: 3 Must, 3 Should and 1 Nice fixed over two rounds; 2 Nice noted (inputs missing between the stop and the resume; residual gap at the 5 min cap).
+  - **Verification**: `just gate` green on `e5b0e5a` (414 tests, coverage 97 %, SonarQube gate passed, no leaks); merged by owner waiver (no gate attestation in this repo).
+  - **Next**: check the resume on the bench; follow-ups #184, #185, #186, #181; vision extra in `pyproject.toml` has no filelock or jinja2 floor.
