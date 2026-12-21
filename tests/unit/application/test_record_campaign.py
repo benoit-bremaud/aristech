@@ -613,6 +613,22 @@ def test_camera_loss_on_a_failed_tick_is_still_seen_at_the_next_one() -> None:
     assert rig.campaign.tick() is RigState.DEGRADED  # RECORDING if the loss was swallowed
 
 
+def test_unwritable_closing_clip_sidecar_does_not_stop_recording() -> None:
+    rig = _closed_clip_rig()
+    write = rig.store.write_sidecar
+
+    def fails_for_video_2(path: str, metadata: SegmentMetadata) -> None:
+        if path == "video-2":
+            raise OSError("folder gone")
+        write(path, metadata)
+
+    rig.store.write_sidecar = fails_for_video_2  # type: ignore[method-assign]
+    rig.run(6)  # the tick at + 13 s: the ring elapses, the write fails
+
+    assert rig.campaign.tick() is RigState.RECORDING  # + 14 s
+    assert rig.audio.open_segment is not None
+
+
 def test_audio_sidecar_failed_at_rotation_keeps_its_last_sample() -> None:
     rig = _Rig()
     rig.run(600)

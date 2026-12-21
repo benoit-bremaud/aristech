@@ -54,6 +54,14 @@
 - Over-long lines in `02-sequence-recording.md` · **Fixed**.
 - Over-long comment line in `record_campaign.py` · **Fixed** (round 4).
 
+## PR review (#215)
+
+- `record_campaign.py` · a closing clip's sidecar that stays unwritable was kept in `_closing`
+  and retried before any device step, so every later tick failed and recording stopped ·
+  **Fixed**: `_flush_closing` clears `_closing` and queues a failed write in `_unwritten`
+  (best-effort retries) before raising; the failed-reopen branch of `_abandon_segments` is gone;
+  test `test_unwritable_closing_clip_sidecar_does_not_stop_recording`.
+
 ## Known limit
 
 - A camera lost on a tick that fails before its health check: the abandoned clip follows the

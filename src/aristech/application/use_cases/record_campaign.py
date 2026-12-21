@@ -293,12 +293,6 @@ class RecordCampaign:
             self._unwritten.append(_Sidecar(audio, "audio", end, settings))
         if clip is None:
             return
-        if self._closing is not None:
-            # A reopen failed to write the old clip's sidecar: its end is already final.
-            closing = self._closing
-            self._unwritten.append(
-                _Sidecar(closing.segment, "video", closing.closed_at, closing.settings)
-            )
         stopped = _best_effort(self._stop_camera_clip) is True
         # Never ask `healthy()` again: the adapter reports a loss once, then reopens the camera.
         on_ring = stopped and not self._camera_lost
@@ -351,11 +345,14 @@ class RecordCampaign:
         closing = self._closing
         if closing is not None:
             end = min(closing.closed_at, ends_by)
-            # Kept with its end on a write error, retried at the next tick.
-            # Its output has closed by now (ring elapsed or next clip opened).
-            self._closing = _ClosingClip(closing.segment, end, closing.settings, on_ring=False)
-            self._write_sidecar(closing.segment, "video", end, closing.settings)
+            # Its output has closed by now (ring elapsed or next clip opened): the end is final.
             self._closing = None
+            try:
+                self._write_sidecar(closing.segment, "video", end, closing.settings)
+            except Exception:
+                # Queued, so a sidecar that stays unwritable cannot block recording (#185).
+                self._unwritten.append(_Sidecar(closing.segment, "video", end, closing.settings))
+                raise
 
     def _write_sidecar(
         self,
