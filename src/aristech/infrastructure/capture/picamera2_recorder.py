@@ -213,7 +213,8 @@ class Picamera2Recorder:
 
     def _close_after_ring(self, circular: Any) -> None:
         with self._close_lock:
-            if self._pending_close is None:  # resumed, superseded or released meanwhile
+            # Resumed, superseded or released meanwhile: a later stop may have armed a new timer.
+            if self._pending_close is not threading.current_thread():
                 return
             self._pending_close = None
             circular.close_output()
@@ -269,6 +270,10 @@ class Picamera2Recorder:
         watcher, self._watcher = self._watcher, None
         if watcher is not None and watcher is not threading.current_thread():
             watcher.join(timeout=2)
+        with self._close_lock:  # stop_encoder below flushes the ring into that output
+            timer, self._pending_close = self._pending_close, None
+        if timer is not None:
+            timer.cancel()
         camera, self._camera = self._camera, None
         self._circular = None
         self._encoder = None

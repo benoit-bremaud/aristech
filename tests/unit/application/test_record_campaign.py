@@ -313,6 +313,36 @@ def test_clip_closed_by_a_camera_loss_is_not_resumed() -> None:
     assert rig.camera.clips == ["video-2", "video-3"]
 
 
+def test_closing_clip_whose_camera_is_lost_is_not_resumed() -> None:
+    # Its file ended at the loss: the next motion opens a new clip.
+    rig = _closed_clip_rig()
+    rig.camera.resumable = True
+    rig.camera.ok = False
+    rig.run(1)  # + 8 s: lost within the ring
+    rig.camera.ok = True
+    rig.camera.motion = True
+
+    rig.run(1)
+
+    assert rig.camera.resumed == 0
+    assert rig.camera.clips == ["video-2", "video-3"]
+    assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=5)
+
+
+def test_resumed_clip_records_inputs_missing_at_the_resume_tick() -> None:
+    rig = _closed_clip_rig()
+    rig.camera.resumable = True
+    rig.audio.missing = ("mic-2",)
+    rig.camera.motion = True
+    rig.run(1)
+    rig.audio.missing = ()
+    rig.camera.motion = False
+
+    rig.run(20)
+
+    assert rig.store.sidecars["video-2"].missing_inputs == ("mic-2",)
+
+
 def test_clip_resume_refused_opens_a_new_clip() -> None:
     rig = _closed_clip_rig()  # the fake's close fired: resume_clip() answers False
     rig.camera.motion = True
