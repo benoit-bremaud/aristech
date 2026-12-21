@@ -563,3 +563,11 @@ Audit session continued past midnight: closed the planning and hygiene work open
   - Pre-push review: 3 Must, 3 Should and 1 Nice fixed over two rounds; 2 Nice noted (inputs missing between the stop and the resume; residual gap at the 5 min cap).
   - **Verification**: `just gate` green on `e5b0e5a` (414 tests, coverage 97 %, SonarQube gate passed, no leaks); merged by owner waiver (no gate attestation in this repo).
   - **Next**: check the resume on the bench; follow-ups #184, #185, #186, #181; vision extra in `pyproject.toml` has no filelock or jinja2 floor.
+- **PR #215 merged** (`6ec75fb`) — `fix(capture): write a sidecar for a segment abandoned on a fault`. Issue #185.
+  - A failed tick stopped the open clip and audio segment without writing their sidecars (spec capture-rig AC3).
+  - Fix (MCDA): reuse the normal close paths best-effort [435/500] over immediate sidecars ending at the fault [350] and a `fault` marker in `missing_inputs` [330]. The clip, stopped by a live camera, closes through the ring (never resumed), else ends at the failed tick; audio ends at its last sample, else at the failed tick; `missing_inputs` keeps the inputs missing while the segment ran.
+  - A sidecar that fails to write (abandoned or closing clip, audio) is queued in memory and retried at each tick, after rotation, and on `close()`; a stuck one never stops the recording. The fault path reuses the tick's own camera check (the adapter reopens a lost camera on a second `healthy()` call).
+  - Sequence and state diagrams updated; test fakes now mirror the adapters (one-time loss report, no audio span on a second stop).
+  - Pre-push review: 9 Should and 12 Nice fixed over five rounds; one PR review finding (closing-clip sidecar blocking every tick) fixed and verified. Known limit: a loss on a tick that fails before its camera check, then `close()` before the next tick, dates the clip end late by under one tick.
+  - **Verification**: `just gate` green on `ff78620` (428 tests, coverage 97 %, SonarQube gate passed, no leaks; 2 cv2 tests skipped in the worktree venv); merged by owner waiver (no gate attestation in this repo).
+  - **Next**: follow-ups #186, #181, #214; pre-existing items in `docs/architecture/reviews/fix-185-sidecar-abandoned-clip.md` (store rotation protection, `close()` exception safety, journal flood, state diagram retry period).
