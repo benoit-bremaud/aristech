@@ -8,7 +8,7 @@
   normal close paths best-effort, the clip through the ring [435/500] over writing both sidecars
   at once with end = now [350] and a `fault` marker in `missing_inputs` [330]
 - Checks run: adversarial review (findings, verify) · `mise x -- just check`
-- Verdict: push gate open after round 2 · Must 0 · Should 7 (fixed) · Nice 7 (fixed)
+- Verdict: push gate open after round 3 · Must 0 · Should 8 (fixed) · Nice 10 (fixed)
 
 ## Pre-push checks
 
@@ -25,8 +25,10 @@
 - `record_campaign.py` · a clip abandoned after a camera loss kept `on_ring`, so `close()` within
   the ring moved its end past the loss · **Fixed** (round 2): `on_ring`
   needs the camera this tick saw healthy, never a second `healthy()` call, which reopens a lost
-  camera in the adapter; test
-  `test_abandoned_clip_of_a_lost_camera_keeps_the_failed_tick_as_end`.
+  camera in the adapter; the fake camera now reports a loss once, like the adapter (round 3),
+  so `test_abandoned_clip_of_a_lost_camera_keeps_the_failed_tick_as_end` fails with a second
+  call; `test_camera_loss_on_a_failed_tick_is_still_seen_at_the_next_one` covers a loss on a
+  tick that fails before its health check.
 - `record_campaign.py` · an audio segment whose sidecar failed inside `_close_audio` lost its
   last-sample end (the adapter has no span on a second stop) · **Fixed**: `_OpenSegment.end` keeps
   it; the fake now drops its span after one stop, like the adapter; test
@@ -35,7 +37,6 @@
   "closes through the ring as above" (an abandoned clip is never resumed) · **Fixed** in the module
   docstring, `02-sequence-recording.md` and `04-state.md`.
 - Review report path · **Fixed**: this file, per the project rule `reviews/<branch>.md`.
-
 - Module docstring still said the abandoned clip "closes like any other" · **Fixed** (round 2).
 
 ## 🔵 Nice to Have
@@ -47,8 +48,16 @@
 - `audio.settings` failing in the abandon path untested · **Fixed**.
 - State diagram: a failed step from any state · **Fixed** in a note.
 - Review report content · **Fixed** (round 2).
-- Stuck-sidecar warning without its cause · **Fixed**: `exc_info` (it still repeats every tick,
-  see the journal-flood follow-up below).
+- Stuck-sidecar warning without its cause · **Fixed**: the error message, no traceback, so a
+  sidecar stuck for long does not flood the journal (round 3).
+- Docstring wrapping · **Fixed** (round 3).
+
+## Known limit
+
+- A camera lost on a tick that fails before its health check: the abandoned clip follows the
+  stop through the ring; the next tick sees the loss and takes it off the ring. Only a `close()`
+  before that tick dates its end late, by under one tick. Asking `healthy()` again would reopen
+  the camera, so the use case cannot know sooner.
 - Over-long lines in `02-sequence-recording.md` · **Fixed**.
 
 ## Out of scope (pre-existing, noted for follow-up)

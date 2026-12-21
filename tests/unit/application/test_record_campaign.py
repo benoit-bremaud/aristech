@@ -38,8 +38,12 @@ class _FakeCamera:
         # False: the pending close already fired, so a reopen within the ring is a new clip (#178).
         self.resumable = False
         self.resumed = 0
+        self.lost = False  # like the adapter: a loss is reported once, then the camera reopens
 
     def healthy(self) -> bool:
+        if self.lost:
+            self.lost = False
+            return False
         return self.ok
 
     def motion_detected(self) -> bool:
@@ -585,17 +589,27 @@ def test_failed_reopen_keeps_both_clips_sidecars() -> None:
 
 def test_abandoned_clip_of_a_lost_camera_keeps_the_failed_tick_as_end() -> None:
     rig = _open_clip_rig()
-    rig.camera.ok = False
+    rig.camera.lost = True
     rig.audio.ok = False
     rig.store.write_sidecar = _raise  # type: ignore[method-assign]
     assert rig.campaign.tick() is RigState.FAULT  # + 2 s: both lost, the audio sidecar fails
     del rig.store.write_sidecar
-    rig.camera.ok = True  # the adapter reopens the camera at the next health check
     rig.clock.advance(3)
 
     rig.campaign.close()
 
     assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=2)
+
+
+def test_camera_loss_on_a_failed_tick_is_still_seen_at_the_next_one() -> None:
+    rig = _open_clip_rig()
+    rig.camera.lost = True
+    rig.store.free_fraction = _raise  # type: ignore[method-assign]
+    assert rig.campaign.tick() is RigState.FAULT  # fails before the health check
+    del rig.store.free_fraction
+    rig.clock.advance(1)
+
+    assert rig.campaign.tick() is RigState.DEGRADED
 
 
 def test_audio_sidecar_failed_at_rotation_keeps_its_last_sample() -> None:

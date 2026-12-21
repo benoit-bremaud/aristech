@@ -21,11 +21,10 @@ opened, camera lost) keeps its end.
 
 A failed tick (FAULT) still gives every open segment its sidecar, best-effort (#185): the clip
 stopped by a live camera closes through the ring, never resumed, otherwise it ends at the
-failed tick; the audio segment ends at its last
-sample, else at the failed tick. Their `missing_inputs` are those seen while they ran. A
-sidecar that cannot be written then is queued in memory and retried at each tick, after
-rotation, and on `close()`; a failing write stays queued and never blocks recording or the FAULT
-path, but the queue is lost if the process exits.
+failed tick; the audio segment ends at its last sample, else at the failed tick. Their
+`missing_inputs` are those seen while they ran. A sidecar that cannot be written then is queued
+in memory and retried at each tick, after rotation, and on `close()`; a failing write stays
+queued and never blocks recording or the FAULT path, but the queue is lost if the process exits.
 """
 
 import logging
@@ -318,9 +317,9 @@ class RecordCampaign:
         for sidecar in pending:
             try:
                 self._write_sidecar(sidecar.segment, sidecar.kind, sidecar.end, sidecar.settings)
-            except Exception:  # noqa: BLE001 — one unwritable sidecar must not stop the rig
+            except Exception as error:  # noqa: BLE001 — one unwritable sidecar must not stop the rig
                 _log.warning(
-                    "queued sidecar for %s still unwritable", sidecar.segment.path, exc_info=True
+                    "queued sidecar for %s still unwritable: %s", sidecar.segment.path, error
                 )
                 self._unwritten.append(sidecar)
 
