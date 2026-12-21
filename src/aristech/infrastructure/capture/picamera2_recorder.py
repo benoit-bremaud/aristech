@@ -6,6 +6,8 @@ frames reach the file only once they leave the buffer. Closing must therefore wa
 `ring_seconds` after the stop request, or the tail of the event is lost.
 If a new clip starts during that wait, the old output is closed at once: the frames it had not
 received yet are exactly the new clip's pre-roll, and `RecordCampaign` dates its end there (#178).
+`resume_clip` instead drops the pending close, so the same output goes on with no frame lost
+(#191); the deferred close and the resume take `_close_lock`, so exactly one of them wins.
 On `close()` a clip still within its ring keeps its output: the pending close is dropped and
 stopping the encoder stops `CircularOutput2`, which flushes the whole ring into it, so that clip
 ends at the release (#180).
@@ -103,6 +105,7 @@ class Picamera2Recorder:
         self._encoder: Any | None = None
         self._clip_open = False
         self._pending_close: threading.Timer | None = None
+        self._close_lock = threading.Lock()
         self._lock = threading.Lock()
         self._motion = False
         self._lost = False
@@ -203,17 +206,36 @@ class Picamera2Recorder:
             self._clip_open = False
             return
         self._clip_open = False
-        timer = threading.Timer(self._ring_seconds, self._circular.close_output)
+        timer = threading.Timer(self._ring_seconds, self._close_after_ring, args=(self._circular,))
         timer.daemon = True
         self._pending_close = timer
         timer.start()
 
-    def _close_pending_now(self) -> None:
-        timer, self._pending_close = self._pending_close, None
-        if timer is not None and timer.is_alive():
+    def _close_after_ring(self, circular: Any) -> None:
+        with self._close_lock:
+            # Resumed, superseded or released meanwhile: a later stop may have armed a new timer.
+            if self._pending_close is not threading.current_thread():
+                return
+            self._pending_close = None
+            circular.close_output()
+
+    def resume_clip(self) -> bool:
+        """Drop the pending close so the stopped clip's output goes on; False if it closed."""
+        with self._close_lock:
+            timer, self._pending_close = self._pending_close, None
+            if timer is None or self._circular is None:
+                return False
             timer.cancel()
-            if self._circular is not None:
-                self._circular.close_output()
+            self._clip_open = True
+            return True
+
+    def _close_pending_now(self) -> None:
+        with self._close_lock:
+            timer, self._pending_close = self._pending_close, None
+            if timer is not None:
+                timer.cancel()
+                if self._circular is not None:
+                    self._circular.close_output()
 
     def settings(self) -> dict[str, str | int | float]:
         """Resolution, fps and the last exposure / gain metadata."""
@@ -234,7 +256,8 @@ class Picamera2Recorder:
 
     def close(self) -> None:
         """Flush the ring into the last clip, stop recording and release the camera."""
-        timer, self._pending_close = self._pending_close, None
+        with self._close_lock:
+            timer, self._pending_close = self._pending_close, None
         if timer is not None:
             timer.cancel()
             # Already firing: the timer is a daemon thread, so wait for it to finish the file
@@ -247,6 +270,10 @@ class Picamera2Recorder:
         watcher, self._watcher = self._watcher, None
         if watcher is not None and watcher is not threading.current_thread():
             watcher.join(timeout=2)
+        with self._close_lock:  # stop_encoder below flushes the ring into that output
+            timer, self._pending_close = self._pending_close, None
+        if timer is not None:
+            timer.cancel()
         camera, self._camera = self._camera, None
         self._circular = None
         self._encoder = None

@@ -42,7 +42,10 @@ sequenceDiagram
         CA-->>UC: motion ended (t_last)
         UC->>CA: stop_clip(at t_close = t_last + 5 s)
         Note over CA: the ring still flushes the clip's last frames for 8 s
-        alt next clip opens at t_next < t_close + 8 s
+        alt motion again at t_next < t_close + 8 s, clip closed by the post-roll
+            UC->>CA: resume_clip()
+            CA-->>UC: true: the pending close is dropped, the same file goes on (#191)
+        else next clip opens at t_next < t_close + 8 s (5 min cap, camera lost, or the close already fired)
             UC->>ST: clip sidecar, end = min(t_next − 8 s, t_start) (the ring front when its output closed)
         else 8 s elapse first
             UC->>ST: clip sidecar, end = t_close
@@ -63,15 +66,17 @@ sequenceDiagram
 
 - The free-space check runs after every closed audio segment and every stored clip, so audio
   alone (no motion) still triggers rotation (spec A1).
-- A closed clip's sidecar waits one ring: if the next clip opens sooner (motion back within 8 s,
-  or the 5 min cap during continuous motion), the camera closes the old file where the new one
-  opens: the old file ends at the ring front, `t_next − 8 s` (#178), and the frames up to the new
-  clip's first keyframe, `t_start`, are in neither file (a gap under one GOP; the old end is
-  capped at `t_start`). A fault or the end of the window during that ring changes nothing;
-  releasing the camera (`close()`) within that ring drops the pending close and stops the ring,
-  which writes all its frames into the clip first, so there the clip ends at the release (#180);
-  a clip whose output already closed, or whose camera was lost (its file ended at the loss), keeps
-  its end.
+- A closed clip's sidecar waits one ring. Motion back within that ring after a post-roll stop
+  resumes the same clip: the camera drops its pending close and the file goes on, with no frame
+  lost and the clip's start kept, so the 5 min cap still counts from it (#191). If the next clip
+  opens instead (the 5 min cap during continuous motion, a camera lost within the ring, or the
+  camera's close already fired), the camera closes the old file where the new one opens: the
+  old file ends at the ring front, `t_next − 8 s` (#178), and the frames up to the new clip's
+  first keyframe, `t_start`, are in neither file (a gap under one GOP; the old end is capped at
+  `t_start`). A fault or the end of the window during that ring changes nothing; releasing the
+  camera (`close()`) within that ring drops the pending close and stops the ring, which writes
+  all its frames into the clip first, so there the clip ends at the release (#180); a clip whose
+  output already closed, or whose camera was lost (its file ended at the loss), keeps its end.
 - A clip starts on the first keyframe old enough to leave the ring, up to one GOP (1 s) after
   `t_tick − 8 s`; the camera reports that frame's sensor time (CLOCK_BOOTTIME) mapped to UTC, so the
   sidecar matches the file to within the boot-to-wall mapping, not the GOP (AC1, #179). The tick

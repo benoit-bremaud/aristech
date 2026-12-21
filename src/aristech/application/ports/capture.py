@@ -51,6 +51,14 @@ class CameraRecorder(Protocol):
         """Close the open clip; no-op if none."""
         ...
 
+    def resume_clip(self) -> bool:
+        """Cancel the pending close of the last stopped clip, so its file goes on (#191).
+
+        False if its output already closed (the ring elapsed, a new clip opened, the camera was
+        lost or released): the use case then opens a new clip.
+        """
+        ...
+
     def settings(self) -> Settings:
         """Resolution, fps, exposure and gain, for the sidecar."""
         ...

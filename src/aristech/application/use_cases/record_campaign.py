@@ -9,12 +9,15 @@ clip's file starts on a keyframe up to one GOP after the ring front, hence the c
 origin) is rejected for the fallback, one ring before the tick.
 
 A closed clip keeps receiving frames for one ring (the camera delays every frame by it), so its
-sidecar is written only when the clip really ends: one ring after the close, or when the next
-clip opens sooner (#178): the old file then ends at the ring front, one ring before the tick
-(never after the new clip's start), and the frames up to the new clip's first keyframe (under
-one GOP) are in neither file. `close()` releases the camera, which writes the ring into a
-clip stopped less than one ring before (#180): that clip ends at the release; one whose output
-already closed (ring elapsed, next clip opened, camera lost) keeps its end.
+sidecar is written only when the clip really ends. Motion within that ring after a post-roll
+close resumes the same clip and file, losing no frame (#191). Otherwise it ends one ring after
+the close, or when the next clip opens sooner (the 5 min cap, or the camera could not resume,
+#178): the old file then ends at the ring front, one ring before the tick (never after the new
+clip's start), and the frames up to the new clip's first keyframe (under one GOP) are in
+neither file. A clip whose camera was lost is never resumed and keeps its end. `close()`
+releases the camera, which writes the ring into a clip stopped less than one ring before
+(#180): that clip ends at the release; one whose output already closed (ring elapsed, next clip
+opened, camera lost) keeps its end.
 """
 
 import logging
@@ -80,6 +83,8 @@ class _ClosingClip:
     # Its output still takes the ring's frames: False once the camera was lost or the output
     # closed (ring elapsed, next clip opened), so a release cannot extend it (#180).
     on_ring: bool = True
+    # Closed by the post-roll, not the 5 min cap: motion within the ring resumes it (#191).
+    resumable: bool = False
 
 
 class RecordCampaign:
@@ -201,19 +206,34 @@ class RecordCampaign:
         if self._camera.motion_detected():
             self._last_motion = now
             if self._clip is None:
+                self._resume_closing(missing)
+            if self._clip is None:
                 path = self._store.path_for("video", now)
                 start = self._clip_start(now, self._camera.start_clip(path))
                 self._clip = _OpenSegment(path, start, "motion", set(missing))
                 # The old output closed when this one opened: its last frame was the ring front,
-                # never after this clip's first frame (a latency-early start, #179).
-                self._flush_closing(min(now - self._config.ring, start))
+                # never after this clip's first frame (a latency-early start, #179). One already
+                # off the ring (camera lost) ended before: it keeps its end.
+                closing = self._closing
+                on_ring = closing is not None and closing.on_ring
+                self._flush_closing(min(now - self._config.ring, start) if on_ring else now)
         clip = self._clip
         if clip is None or self._last_motion is None:
             return
         quiet = now - self._last_motion >= self._config.post_roll
         too_long = now - clip.start >= self._config.max_clip
         if quiet or too_long:
-            self._close_clip(now)
+            self._close_clip(now, resumable=not too_long)
+
+    def _resume_closing(self, missing: tuple[str, ...]) -> None:
+        """Reopen the clip closed by the post-roll within one ring, if the camera still can."""
+        closing = self._closing
+        if closing is None or not (closing.on_ring and closing.resumable):
+            return
+        if self._camera.resume_clip():
+            closing.segment.missing.update(missing)
+            self._clip = closing.segment
+            self._closing = None
 
     def _clip_start(self, now: datetime, first_frame: datetime | None) -> datetime:
         """The camera's first-frame time if it is plausible, else one ring before `now`."""
@@ -251,11 +271,16 @@ class RecordCampaign:
         self._write_sidecar(self._audio_segment, "audio", end, self._audio.settings())
         self._audio_segment = None
 
-    def _close_clip(self, now: datetime, on_ring: bool = True) -> None:
+    def _close_clip(self, now: datetime, on_ring: bool = True, resumable: bool = False) -> None:
+        if not on_ring and self._closing is not None:
+            # The camera was lost: the closing clip's file ended at the loss (#180, #191).
+            self._closing = replace(self._closing, on_ring=False, resumable=False)
         if self._clip is None:
             return
         self._camera.stop_clip()
-        self._closing = _ClosingClip(self._clip, now, self._camera.settings(), on_ring)
+        self._closing = _ClosingClip(
+            self._clip, now, self._camera.settings(), on_ring, on_ring and resumable
+        )
         self._clip = None
 
     def _flush_closing(self, ends_by: datetime) -> None:

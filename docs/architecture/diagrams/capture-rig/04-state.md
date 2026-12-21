@@ -17,6 +17,7 @@ stateDiagram-v2
         Buffering --> SavingClip: motion in ROI
         SavingClip --> SavingClip: motion again (extend clip)
         SavingClip --> Buffering: 5 s post-roll elapsed or 5 min cap
+        Buffering --> SavingClip: motion within 8 s of a post-roll stop (resume the same clip, #191)
     }
 
     Recording --> Degraded: one mic or camera lost
@@ -38,7 +39,8 @@ stateDiagram-v2
   starts on a keyframe (one per second); the ring holds the 5 s pre-roll plus a 3 s margin for
   both, so *SavingClip* starts ≥ 5 s before the first motion frame while a tick's work stays under
   about 0.9 s (spec AC7, #174).
-- Leaving *SavingClip* stops the clip, but its file keeps receiving the ring for 8 s; its sidecar
+- Leaving *SavingClip* stops the clip, but its file keeps receiving the ring for 8 s; motion within
+  that ring after a post-roll stop resumes the same clip and file (#191). Otherwise its sidecar
   ends at the stop tick, or at the next clip's start if *SavingClip* is re-entered sooner (#178),
   or at the release on `close()` within that ring, which writes the ring into it first, unless
   the camera was lost (its file ended at the loss) (#180).

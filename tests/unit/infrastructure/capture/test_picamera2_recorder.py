@@ -204,6 +204,151 @@ def test_new_clip_during_flush_closes_the_old_one_at_once(camera: _FakeCamera) -
     assert camera.output.open is False
 
 
+def test_resume_keeps_the_stopped_clip_output_open(camera: _FakeCamera) -> None:
+    # #191: the same file goes on, so no frame falls between two clips.
+    camera.frames = [_frame(100)] * 10_000
+    recorder = Picamera2Recorder(ring_seconds=0.1, motion_hz=10)
+    recorder.healthy()
+    recorder.start_clip("a.mp4")
+    recorder.stop_clip()
+
+    assert recorder.resume_clip() is True
+
+    time.sleep(0.3)
+    assert camera.output.open is True
+    assert camera.output.outputs == ["a.mp4"]
+    recorder.stop_clip()  # stoppable again, with a fresh ring delay
+    time.sleep(0.3)
+    assert camera.output.open is False
+    recorder.close()
+
+
+@pytest.mark.parametrize("fired", [False, True])
+def test_resume_is_refused_without_a_pending_close(camera: _FakeCamera, fired: bool) -> None:
+    camera.frames = [_frame(100)] * 10_000
+    recorder = Picamera2Recorder(ring_seconds=0.05, motion_hz=10)
+    recorder.healthy()
+    recorder.start_clip("a.mp4")
+    if fired:
+        recorder.stop_clip()
+        time.sleep(0.2)
+
+    assert recorder.resume_clip() is False
+    recorder.close()
+
+
+def test_resume_waits_for_a_close_already_running_then_is_refused(camera: _FakeCamera) -> None:
+    # The deferred close and the resume share one lock: exactly one of them wins (#190).
+    camera.frames = [_frame(100)] * 10_000
+    recorder = Picamera2Recorder(ring_seconds=0.01, motion_hz=10)
+    recorder.healthy()
+    recorder.start_clip("a.mp4")
+    clip = camera.output.output._output
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_stop() -> None:
+        entered.set()
+        release.wait(2)
+        clip.calls.append("stop")
+
+    clip.stop = slow_stop
+    recorder.stop_clip()
+    assert entered.wait(2)
+    result: list[bool] = []
+    resumer = threading.Thread(target=lambda: result.append(recorder.resume_clip()))
+    resumer.start()
+
+    resumer.join(0.1)
+    assert resumer.is_alive()
+    release.set()
+    resumer.join(2)
+    assert result == [False]
+    recorder.start_clip("b.mp4")  # the old output closed once: the new one opens cleanly
+    assert camera.output.outputs == ["a.mp4", "b.mp4"]
+    assert clip.calls.count("stop") == 1
+    recorder.close()
+
+
+def test_new_clip_racing_the_deferred_close_closes_the_old_output_once(
+    camera: _FakeCamera,
+) -> None:
+    # #190: a timer that fires after the reopen took the pending close does nothing.
+    camera.frames = [_frame(100)] * 10_000
+    recorder = Picamera2Recorder(ring_seconds=5, motion_hz=10)
+    recorder.healthy()
+    recorder.start_clip("a.mp4")
+    recorder.stop_clip()
+    circular = camera.output
+
+    recorder.start_clip("b.mp4")
+    recorder._close_after_ring(circular)  # the cancelled timer firing late
+
+    assert circular.open is True
+    assert circular.outputs == ["a.mp4", "b.mp4"]
+    recorder.close()
+
+
+class _FiredTimer(threading.Timer):
+    """A timer whose callback is already past `cancel()`: it runs once `go` is set."""
+
+    def __init__(self, interval: float, function: Any, args: Any = None) -> None:
+        super().__init__(interval, function, args)
+        self.go = threading.Event()
+
+    def cancel(self) -> None:
+        pass  # too late: the callback is already running
+
+    def run(self) -> None:
+        self.go.wait(2)
+        self.function(*self.args)
+
+
+def test_stale_timer_after_a_resume_and_a_new_stop_does_not_cut_the_ring(
+    camera: _FakeCamera, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A timer that fired just before the resume must not close the output a new stop delays.
+    monkeypatch.setattr(picamera2_recorder.threading, "Timer", _FiredTimer)
+    camera.frames = [_frame(100)] * 10_000
+    recorder = Picamera2Recorder(ring_seconds=5, motion_hz=10)
+    recorder.healthy()
+    recorder.start_clip("a.mp4")
+    recorder.stop_clip()
+    stale = recorder._pending_close
+    assert recorder.resume_clip() is True
+    recorder.stop_clip()
+    fresh = recorder._pending_close
+    assert isinstance(stale, _FiredTimer)
+    assert isinstance(fresh, _FiredTimer)
+
+    stale.go.set()
+    stale.join(2)
+
+    assert camera.output.open is True
+    fresh.go.set()
+    fresh.join(2)
+    assert camera.output.open is False
+    recorder.close()
+
+
+def test_camera_lost_within_the_ring_drops_the_pending_close(camera: _FakeCamera) -> None:
+    camera.frames = [_frame(100)] * 10_000
+    recorder = Picamera2Recorder(ring_seconds=5, motion_hz=10)
+    recorder.healthy()
+    recorder.start_clip("a.mp4")
+    clip = camera.output.output
+    recorder.stop_clip()
+    recorder._lost = True
+
+    assert recorder.healthy() is False  # released: the encoder stop flushed the ring
+    assert recorder.healthy() is True  # a new ring
+    assert recorder.resume_clip() is False
+    recorder.start_clip("b.mp4")  # no close of the new, empty ring
+
+    assert clip.frames[-1] == b"ring"
+    assert camera.output.outputs == ["b.mp4"]
+    recorder.close()
+
+
 def test_close_flushes_the_ring_into_the_open_clip(camera: _FakeCamera) -> None:
     camera.frames = [_frame(100)] * 10_000
     recorder = Picamera2Recorder(ring_seconds=5, motion_hz=10)
