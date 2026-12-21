@@ -85,9 +85,9 @@ sequenceDiagram
   libcamera documents the sensor time as CLOCK_BOOTTIME; the Pi never suspends, so it equals
   CLOCK_MONOTONIC there.
 - A failed tick (an adapter or store error) still closes every open segment with its sidecar,
-  best-effort (#185): the clip is stopped and closes through the ring as above, never resumed (or
-  ends at the failed tick if the camera could not stop it or was lost); the audio segment ends at its last sample, else
-  at the failed tick. A sidecar the store cannot write is queued in memory and retried at each tick and
-  on `close()` without stopping the recording; no release or write error can keep the rig out
-  of *Fault*.
+  best-effort (#185): the clip is stopped and closes through the ring as above, never resumed
+  (or ends at the failed tick if the camera could not stop it or was lost); the audio segment
+  ends at its last sample, else at the failed tick. A sidecar the store cannot write is queued
+  in memory and retried at each tick and on `close()` without stopping the recording; no
+  release or write error can keep the rig out of *Fault*.
 - Fault branches (mic, camera, disk) are in the [state diagram](04-state.md).

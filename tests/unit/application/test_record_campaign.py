@@ -590,6 +590,7 @@ def test_abandoned_clip_of_a_lost_camera_keeps_the_failed_tick_as_end() -> None:
     rig.store.write_sidecar = _raise  # type: ignore[method-assign]
     assert rig.campaign.tick() is RigState.FAULT  # + 2 s: both lost, the audio sidecar fails
     del rig.store.write_sidecar
+    rig.camera.ok = True  # the adapter reopens the camera at the next health check
     rig.clock.advance(3)
 
     rig.campaign.close()

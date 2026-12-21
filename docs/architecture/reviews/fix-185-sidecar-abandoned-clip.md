@@ -8,13 +8,13 @@
   normal close paths best-effort, the clip through the ring [435/500] over writing both sidecars
   at once with end = now [350] and a `fault` marker in `missing_inputs` [330]
 - Checks run: adversarial review (findings, verify) · `mise x -- just check`
-- Verdict: see round 2 below · Must 0 · Should 5 (fixed) · Nice 4 (fixed)
+- Verdict: push gate open after round 2 · Must 0 · Should 7 (fixed) · Nice 7 (fixed)
 
 ## Pre-push checks
 
 | Step | Result |
 |---|---|
-| Tests | ✅ `just check` green; coverage 97.36 %, `record_campaign.py` 100 % |
+| Tests | ✅ `just check` green; coverage 97.37 %, `record_campaign.py` 100 % |
 | Security | ✅ semgrep, osv, gitleaks clean |
 
 ## 🟡 Should Have
@@ -23,7 +23,9 @@
   stayed in *Fault* and recorded nothing · **Fixed**: each queued write is best-effort, a failing
   one stays queued and recording goes on; test `test_one_unwritable_sidecar_does_not_stop_recording`.
 - `record_campaign.py` · a clip abandoned after a camera loss kept `on_ring`, so `close()` within
-  the ring moved its end past the loss · **Fixed**: `on_ring` also needs a healthy camera; test
+  the ring moved its end past the loss · **Fixed** (round 2): `on_ring`
+  needs the camera this tick saw healthy, never a second `healthy()` call, which reopens a lost
+  camera in the adapter; test
   `test_abandoned_clip_of_a_lost_camera_keeps_the_failed_tick_as_end`.
 - `record_campaign.py` · an audio segment whose sidecar failed inside `_close_audio` lost its
   last-sample end (the adapter has no span on a second stop) · **Fixed**: `_OpenSegment.end` keeps
@@ -34,6 +36,8 @@
   docstring, `02-sequence-recording.md` and `04-state.md`.
 - Review report path · **Fixed**: this file, per the project rule `reviews/<branch>.md`.
 
+- Module docstring still said the abandoned clip "closes like any other" · **Fixed** (round 2).
+
 ## 🔵 Nice to Have
 
 - Failing-store test claimed a retry it did not prove · **Fixed**: no reopen on that tick; it now
@@ -42,6 +46,10 @@
   once each.
 - `audio.settings` failing in the abandon path untested · **Fixed**.
 - State diagram: a failed step from any state · **Fixed** in a note.
+- Review report content · **Fixed** (round 2).
+- Stuck-sidecar warning without its cause · **Fixed**: `exc_info` (it still repeats every tick,
+  see the journal-flood follow-up below).
+- Over-long lines in `02-sequence-recording.md` · **Fixed**.
 
 ## Out of scope (pre-existing, noted for follow-up)
 
