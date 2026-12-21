@@ -1,3 +1,4 @@
+from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import NoReturn
@@ -86,7 +87,8 @@ class _FakeAudio:
 
     def stop_segment(self) -> tuple[datetime, datetime] | None:
         self.open_segment = None
-        return self.span
+        span, self.span = self.span, None  # like the adapter: a second stop has no span
+        return span
 
     def settings(self) -> Mapping[str, str | int | float]:
         return {"sample_rate_hz": 48_000}
@@ -99,6 +101,7 @@ class _FakeStore:
     def __init__(self) -> None:
         self.free = 0.5
         self.sidecars: dict[str, SegmentMetadata] = {}
+        self.writes: Counter[str] = Counter()
         self.deletable = 0
         self.deleted = 0
         self._count = 0
@@ -109,6 +112,7 @@ class _FakeStore:
 
     def write_sidecar(self, path: str, metadata: SegmentMetadata) -> None:
         self.sidecars[path] = metadata
+        self.writes[path] += 1
 
     def free_fraction(self) -> float:
         return self.free
@@ -547,16 +551,19 @@ def test_fault_with_a_failing_store_still_enters_fault_and_retries_the_sidecars(
     rig.store.write_sidecar = _raise  # type: ignore[method-assign]
     rig.audio.stop_segment = _raise  # type: ignore[method-assign]
     rig.camera.settings = _raise  # type: ignore[method-assign]
+    rig.audio.settings = _raise  # type: ignore[method-assign]
     _fail_next_tick(rig)  # + 2 s
-    assert rig.campaign.tick() is RigState.FAULT  # the queued sidecar fails again
-    del rig.store.write_sidecar, rig.audio.stop_segment, rig.camera.settings
+    del rig.audio.stop_segment, rig.camera.settings, rig.audio.settings
+    rig.camera.motion = False  # no reopen, whose own flush would fail the tick
+    assert rig.campaign.tick() is RigState.DEGRADED  # the queued sidecars fail; recording goes on
+    del rig.store.write_sidecar
     rig.clock.advance(1)
 
     rig.campaign.tick()
     rig.campaign.close()
 
     assert rig.store.sidecars["audio-1"].end_utc == _NOON + timedelta(seconds=2)
-    assert rig.store.sidecars["audio-1"].settings == {"sample_rate_hz": 48_000}
+    assert rig.store.sidecars["audio-1"].settings == {}
     assert rig.store.sidecars["video-2"].settings == {}
 
 
@@ -573,6 +580,55 @@ def test_failed_reopen_keeps_both_clips_sidecars() -> None:
 
     assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=1)
     assert rig.store.sidecars["video-3"].end_utc == _NOON + timedelta(seconds=10)
+    assert set(rig.store.writes.values()) == {1}
+
+
+def test_abandoned_clip_of_a_lost_camera_keeps_the_failed_tick_as_end() -> None:
+    rig = _open_clip_rig()
+    rig.camera.ok = False
+    rig.audio.ok = False
+    rig.store.write_sidecar = _raise  # type: ignore[method-assign]
+    assert rig.campaign.tick() is RigState.FAULT  # + 2 s: both lost, the audio sidecar fails
+    del rig.store.write_sidecar
+    rig.clock.advance(3)
+
+    rig.campaign.close()
+
+    assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=2)
+
+
+def test_audio_sidecar_failed_at_rotation_keeps_its_last_sample() -> None:
+    rig = _Rig()
+    rig.run(600)
+    first = _NOON + timedelta(seconds=0.2)
+    last = _NOON + timedelta(seconds=599.7)
+    rig.audio.span = (first, last)
+    rig.store.write_sidecar = _raise  # type: ignore[method-assign]
+    assert rig.campaign.tick() is RigState.FAULT  # + 600 s: rotation, the write failed
+    del rig.store.write_sidecar
+    rig.clock.advance(1)
+
+    rig.campaign.tick()
+
+    sidecar = rig.store.sidecars["audio-1"]
+    assert (sidecar.start_utc, sidecar.end_utc) == (first, last)
+
+
+def test_one_unwritable_sidecar_does_not_stop_recording() -> None:
+    rig = _open_clip_rig()
+    _fail_next_tick(rig)
+    write = rig.store.write_sidecar
+
+    def fails_for_audio_1(path: str, metadata: SegmentMetadata) -> None:
+        if path == "audio-1":
+            raise OSError("folder gone")
+        write(path, metadata)
+
+    rig.store.write_sidecar = fails_for_audio_1  # type: ignore[method-assign]
+    rig.clock.advance(1)
+
+    assert rig.campaign.tick() is RigState.DEGRADED  # colony mic still missing
+    assert rig.audio.open_segment is not None
 
 
 def _raise(*_: object) -> NoReturn:

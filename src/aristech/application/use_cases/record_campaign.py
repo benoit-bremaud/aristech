@@ -22,8 +22,9 @@ opened, camera lost) keeps its end.
 A failed tick (FAULT) still gives every open segment its sidecar, best-effort (#185): the clip
 is stopped and closes like any other, through the ring; the audio segment ends at its last
 sample, else at the failed tick. Their `missing_inputs` are those seen while they ran. A
-sidecar that cannot be written then is queued and retried at each tick and on `close()`, so a
-failing store never blocks the FAULT path nor loses the metadata.
+sidecar that cannot be written then is queued in memory and retried at each tick, after
+rotation, and on `close()`; a failing write stays queued and never blocks recording or the FAULT
+path, but the queue is lost if the process exits.
 """
 
 import logging
@@ -82,6 +83,7 @@ class _OpenSegment:
     start: datetime
     trigger: str
     missing: set[str] = field(default_factory=set)
+    end: datetime | None = None  # set once stopped, so a failed sidecar write keeps it (#185)
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,10 +281,11 @@ class RecordCampaign:
         audio, clip = self._audio_segment, self._clip
         self._audio_segment = self._clip = None
         if audio is not None:
-            end = now
-            span = _best_effort(self._audio.stop_segment)
-            if span is not None:
-                audio.start, end = span
+            end = audio.end or now
+            if audio.end is None:  # not stopped yet: _close_audio did not get that far
+                span = _best_effort(self._audio.stop_segment)
+                if span is not None:
+                    audio.start, end = span
             settings = _best_effort(self._audio.settings) or {}
             self._unwritten.append(_Sidecar(audio, "audio", end, settings))
         if clip is None:
@@ -294,20 +297,25 @@ class RecordCampaign:
                 _Sidecar(closing.segment, "video", closing.closed_at, closing.settings)
             )
         stopped = _best_effort(self._stop_camera_clip) is True
+        on_ring = stopped and _best_effort(self._camera.healthy) is True
         settings = _best_effort(self._camera.settings) or {}
-        # Stopped: its file takes the ring like any closed clip. Otherwise it ends here.
-        self._closing = _ClosingClip(clip, now, settings, on_ring=stopped)
+        # Stopped by a live camera: its file takes the ring like any closed clip, but is never
+        # resumed. Otherwise (stop failed, camera lost) the file ends here.
+        self._closing = _ClosingClip(clip, now, settings, on_ring=on_ring)
 
     def _stop_camera_clip(self) -> bool:
         self._camera.stop_clip()
         return True
 
     def _write_unwritten(self) -> None:
-        """Write the queued sidecars; one that fails stays queued for the next try."""
-        while self._unwritten:
-            sidecar = self._unwritten[0]
-            self._write_sidecar(sidecar.segment, sidecar.kind, sidecar.end, sidecar.settings)
-            self._unwritten.pop(0)
+        """Write the queued sidecars; one that fails stays queued and recording goes on."""
+        pending, self._unwritten = self._unwritten, []
+        for sidecar in pending:
+            try:
+                self._write_sidecar(sidecar.segment, sidecar.kind, sidecar.end, sidecar.settings)
+            except Exception:  # noqa: BLE001 — one unwritable sidecar must not stop the rig
+                _log.warning("queued sidecar for %s still unwritable", sidecar.segment.path)
+                self._unwritten.append(sidecar)
 
     def _close_audio(self, now: datetime) -> None:
         if self._audio_segment is None:
@@ -316,6 +324,7 @@ class RecordCampaign:
         end = now
         if span is not None:
             self._audio_segment.start, end = span
+        self._audio_segment.end = end
         self._write_sidecar(self._audio_segment, "audio", end, self._audio.settings())
         self._audio_segment = None
 

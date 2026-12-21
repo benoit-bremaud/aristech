@@ -1,0 +1,51 @@
+# Local review — aristech (#185, write a sidecar for a segment abandoned on a fault)
+
+- Date: 2026-12-21
+- Scope: branch diff `dev...fix/185-sidecar-abandoned-clip` (`RecordCampaign._abandon_segments`
+  closes the audio segment and clip best-effort, a queue of unwritten sidecars retried at each
+  tick and on `close()`, tests, sequence and state diagrams)
+- Option chosen by MCDA (computed by script, stable when the first two weights swap): reuse the
+  normal close paths best-effort, the clip through the ring [435/500] over writing both sidecars
+  at once with end = now [350] and a `fault` marker in `missing_inputs` [330]
+- Checks run: adversarial review (findings, verify) · `mise x -- just check`
+- Verdict: see round 2 below · Must 0 · Should 5 (fixed) · Nice 4 (fixed)
+
+## Pre-push checks
+
+| Step | Result |
+|---|---|
+| Tests | ✅ `just check` green; coverage 97.36 %, `record_campaign.py` 100 % |
+| Security | ✅ semgrep, osv, gitleaks clean |
+
+## 🟡 Should Have
+
+- `record_campaign.py` · one permanently unwritable queued sidecar failed every tick, so the rig
+  stayed in *Fault* and recorded nothing · **Fixed**: each queued write is best-effort, a failing
+  one stays queued and recording goes on; test `test_one_unwritable_sidecar_does_not_stop_recording`.
+- `record_campaign.py` · a clip abandoned after a camera loss kept `on_ring`, so `close()` within
+  the ring moved its end past the loss · **Fixed**: `on_ring` also needs a healthy camera; test
+  `test_abandoned_clip_of_a_lost_camera_keeps_the_failed_tick_as_end`.
+- `record_campaign.py` · an audio segment whose sidecar failed inside `_close_audio` lost its
+  last-sample end (the adapter has no span on a second stop) · **Fixed**: `_OpenSegment.end` keeps
+  it; the fake now drops its span after one stop, like the adapter; test
+  `test_audio_sidecar_failed_at_rotation_keeps_its_last_sample`.
+- Docs · queue order ("first"), a claim that metadata is never lost (the queue is in memory), and
+  "closes through the ring as above" (an abandoned clip is never resumed) · **Fixed** in the module
+  docstring, `02-sequence-recording.md` and `04-state.md`.
+- Review report path · **Fixed**: this file, per the project rule `reviews/<branch>.md`.
+
+## 🔵 Nice to Have
+
+- Failing-store test claimed a retry it did not prove · **Fixed**: no reopen on that tick; it now
+  asserts recording goes on.
+- Duplicate sidecar writes invisible to the fake · **Fixed**: `_FakeStore.writes` counter, asserted
+  once each.
+- `audio.settings` failing in the abandon path untested · **Fixed**.
+- State diagram: a failed step from any state · **Fixed** in a note.
+
+## Out of scope (pre-existing, noted for follow-up)
+
+- `file_segment_store.py`: a media file whose sidecar write failed loses its rotation protection.
+- `RecordCampaign.close()` is not exception-safe: a store error skips the device release.
+- `_log.exception` every second during a persistent failure can flood the journal.
+- `04-state.md`: "retry every 60 s" while the code retries every tick.

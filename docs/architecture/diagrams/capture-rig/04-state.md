@@ -47,8 +47,10 @@ stateDiagram-v2
   or at the release on `close()` within that ring, which writes the ring into it first, unless
   the camera was lost (its file ended at the loss) (#180).
 - Entering *Fault* on a failed step closes the open audio segment and clip, best-effort, and
-  queues their sidecars; the queue is written first at each later tick, so a segment's metadata
-  survives a store error (#185). `missing_inputs` holds the inputs missing while it ran.
+  queues their sidecars; the queue is written at each later tick, after rotation, and on
+  `close()`, so a segment's metadata survives a store error (#185); a sidecar still unwritable
+  stays queued without stopping the recording. A failed step from any state enters *Fault* the
+  same way. `missing_inputs` holds the inputs missing while it ran.
 - Power loss or a process exit from any state restarts at *SelfCheck* (spec A5): the systemd
   unit `deploy/systemd/aristech-record.service` starts the recorder at boot and restarts it
   10 s after any exit (see [05-deployment](05-deployment.md)).
