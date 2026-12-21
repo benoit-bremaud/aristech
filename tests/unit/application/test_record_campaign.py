@@ -34,6 +34,9 @@ class _FakeCamera:
         self.open_clip: str | None = None
         self.first_frame: datetime | None = None
         self.closed = False
+        # False: the pending close already fired, so a reopen within the ring is a new clip (#178).
+        self.resumable = False
+        self.resumed = 0
 
     def healthy(self) -> bool:
         return self.ok
@@ -48,6 +51,12 @@ class _FakeCamera:
 
     def stop_clip(self) -> None:
         self.open_clip = None
+
+    def resume_clip(self) -> bool:
+        if self.resumable:
+            self.resumed += 1
+            self.open_clip = self.clips[-1]
+        return self.resumable
 
     def settings(self) -> Mapping[str, str | int | float]:
         return {"fps": 30}
@@ -247,6 +256,70 @@ def test_clip_reopened_after_one_ring_keeps_its_close_tick() -> None:
     rig.run(1)
 
     assert rig.store.sidecars["video-2"].end_utc == _NOON + timedelta(seconds=5)
+
+
+def test_motion_within_the_ring_resumes_the_same_clip() -> None:
+    # #191: the pending close is dropped, so no frame falls between two files.
+    rig = _closed_clip_rig()
+    rig.camera.resumable = True
+    rig.camera.motion = True
+    rig.run(1)  # + 8 s, within the ring of the stop at + 5 s
+    rig.camera.motion = False
+
+    rig.run(6)  # quiet again: stopped at + 13 s
+
+    assert rig.camera.clips == ["video-2"]
+    assert rig.camera.resumed == 1
+    assert "video-2" not in rig.store.sidecars
+    rig.run(8)
+    sidecar = rig.store.sidecars["video-2"]
+    assert sidecar.start_utc == _NOON - timedelta(seconds=8)
+    assert sidecar.end_utc == _NOON + timedelta(seconds=13)
+
+
+def test_resumed_clip_keeps_its_start_for_the_five_minute_cap() -> None:
+    rig = _closed_clip_rig()
+    rig.camera.resumable = True
+    rig.camera.motion = True
+
+    rig.run(292)  # + 300 s: the cap counts from the first open at _NOON
+
+    assert rig.camera.clips == ["video-2", "video-3"]
+
+
+def test_capped_clip_is_not_resumed() -> None:
+    rig = _Rig()
+    rig.camera.resumable = True
+    rig.camera.motion = True
+
+    rig.run(301)
+
+    assert rig.camera.resumed == 0
+    assert len(rig.camera.clips) == 2
+
+
+def test_clip_closed_by_a_camera_loss_is_not_resumed() -> None:
+    rig = _Rig()
+    rig.camera.resumable = True
+    rig.camera.motion = True
+    rig.run(1)
+    rig.camera.ok = False
+    rig.run(1)  # lost: the adapter released the camera and the clip's output
+    rig.camera.ok = True
+
+    rig.run(1)
+
+    assert rig.camera.resumed == 0
+    assert rig.camera.clips == ["video-2", "video-3"]
+
+
+def test_clip_resume_refused_opens_a_new_clip() -> None:
+    rig = _closed_clip_rig()  # the fake's close fired: resume_clip() answers False
+    rig.camera.motion = True
+
+    rig.run(1)
+
+    assert rig.camera.clips == ["video-2", "video-3"]
 
 
 def _closed_clip_rig() -> _Rig:
