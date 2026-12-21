@@ -1,5 +1,6 @@
 # Lock source for the `vision` extra; floors per ADR-0012 (Dependabot alerts, 2026-10-16) and
 # ADR-0026 (osv-scanner, 2026-10-30: Pillow 13 needs Python >= 3.11).
+# filelock floor: 30 osv advisories below 4.3.0 (#206, 2026-12-21).
 numpy<2
 pandas
 torch>=2.13
@@ -9,4 +10,4 @@ PyYAML
 python-dotenv>=1.2.2
 Pillow>=13.0
 jinja2>=3.1.6
-filelock>=4.2.1
+filelock>=4.3.0
